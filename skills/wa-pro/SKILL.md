@@ -35,6 +35,26 @@ Do NOT confuse with normal WhatsApp chat routing — this is for querying the pa
 wa-pro search "<query>" [--sender <name>] [--group <name>] [--after <date>] [--before <date>] [--limit <N>]
 ```
 
+Keyword / full-text search (FTS5, with a LIKE fallback).
+
+### Semantic & hybrid search
+
+```bash
+# Build/update the sidecar embedding index first (incremental; --rebuild to start over)
+wa-pro semantic build [--account <id>] [--limit <N>] [--rebuild]
+
+# Meaning-based vector search
+wa-pro semantic search "<query>" [--account <id>] [--conversation <jid>] [--limit <N>] [--min-score <0-1>]
+
+# Fuse keyword (FTS) + semantic results via Reciprocal Rank Fusion
+wa-pro hybrid "<query>" [--account <id>] [--conversation <jid>] [--limit <N>]
+```
+
+Embeddings default to a deterministic offline `hash` provider (no API key, lexical-fuzzy). For
+real semantic recall set `WA_PRO_EMBED_PROVIDER=openai` + `OPENAI_API_KEY`, then run
+`wa-pro semantic build --rebuild`. Build the index before searching; rebuild after switching
+providers. Use `wa-pro hybrid` when you want both exact keyword matches and meaning-based matches.
+
 ### Conversation history
 
 ```bash

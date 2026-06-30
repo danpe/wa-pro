@@ -121,6 +121,38 @@ wa-pro conversations [--account <id>] [--limit <N>]
 wa-pro stats [--account <id>] [--after <date>] [--group-by sender|group|day|hour]
 ```
 
+### Semantic & Hybrid Search
+
+Vector search lives in a **sidecar index** (`semantic-index.db`, kept next to the observer
+`messages.db`). It is built on demand from the observer database and never modifies it, so it
+can be deleted and rebuilt freely.
+
+```bash
+# Build / update the embedding index (incremental; resumes from a high-water mark)
+wa-pro semantic build [--account <id>] [--limit <N>] [--rebuild] [--provider hash|openai]
+
+# Semantic (vector similarity) search — meaning-based, not keyword-based
+wa-pro semantic search "<query>" [--account <id>] [--conversation <jid>] [--limit <N>] [--min-score <0-1>]
+
+# Hybrid search — fuses FTS5 keyword results with semantic results (Reciprocal Rank Fusion)
+wa-pro hybrid "<query>" [--account <id>] [--conversation <jid>] [--limit <N>] [--candidates <N>] [--k <N>]
+```
+
+**Embedding providers.** The default `hash` provider is deterministic, offline, and
+dependency-free — good for lexical-fuzzy recall and for testing the pipeline without API keys.
+For real semantic embeddings, opt in explicitly:
+
+```bash
+export WA_PRO_EMBED_PROVIDER=openai
+export OPENAI_API_KEY=sk-...
+export WA_PRO_EMBED_MODEL=text-embedding-3-small   # optional, this is the default
+wa-pro semantic build --rebuild                    # rebuild when switching providers
+```
+
+The index records the model it was built with and refuses to mix embedding spaces — switching
+providers requires `--rebuild`. The sidecar path can be overridden with `--index-db` or
+`WA_PRO_INDEX_DB`.
+
 ### Backfill Commands
 
 ```bash

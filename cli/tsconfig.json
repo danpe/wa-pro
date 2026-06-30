@@ -14,5 +14,5 @@
     "sourceMap": true,
     "noEmit": true
   },
-  "include": ["src/**/*", "bin/**/*", "../src/observer/**/*"]
+  "include": ["src/**/*", "bin/**/*", "../src/observer/**/*", "../src/semantic/**/*"]
 }

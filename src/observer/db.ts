@@ -798,6 +798,63 @@ export class ObserverDB {
     return rows[0];
   }
 
+  // ── Semantic index support ───────────────────────────────────────
+  //
+  // Read-only helpers used by the sidecar vector indexer/search. They never
+  // mutate the canonical store; the embedding index lives in a separate DB.
+
+  /**
+   * Fetch messages eligible for embedding: non-empty textual content, ordered
+   * by canonical id ascending and starting after `afterId` (the indexer's
+   * high-water mark). Optionally scoped to one account.
+   */
+  getMessagesForEmbedding(params: {
+    afterId?: number;
+    accountId?: string;
+    limit?: number;
+  }): Array<Record<string, unknown>> {
+    const conditions: string[] = ["content IS NOT NULL", "TRIM(content) != ''"];
+    const binds: Record<string, unknown> = {};
+    if (params.afterId) {
+      conditions.push("id > :afterId");
+      binds[":afterId"] = params.afterId;
+    }
+    if (params.accountId) {
+      conditions.push("account_id = :accountId");
+      binds[":accountId"] = params.accountId;
+    }
+    const limit = Math.min(params.limit ?? 1000, 100000);
+    binds[":limit"] = limit;
+    return this.query(
+      `SELECT id, message_id, account_id, sender_name, group_name,
+              conversation_id, content, timestamp
+       FROM messages
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY id ASC
+       LIMIT :limit`,
+      binds,
+    );
+  }
+
+  /** Fetch full message rows by canonical id. Order of the result is unspecified. */
+  getMessagesByIds(ids: number[]): Array<Record<string, unknown>> {
+    if (ids.length === 0) return [];
+    const placeholders = ids.map((_, i) => `:id${i}`).join(", ");
+    const binds: Record<string, unknown> = {};
+    ids.forEach((id, i) => {
+      binds[`:id${i}`] = id;
+    });
+    return this.query(
+      `SELECT id, message_id, account_id, sender, sender_name, sender_e164,
+              conversation_id, is_group, group_id, group_name, content,
+              media_type, media_path, timestamp, logged_at, message_type,
+              ref_message_id, source
+       FROM messages
+       WHERE id IN (${placeholders})`,
+      binds,
+    );
+  }
+
   // ── Key migration ────────────────────────────────────────────────
 
   /** Migrate unscoped keys (from before per-account support) to global.* prefix. */
