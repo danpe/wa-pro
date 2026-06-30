@@ -76,6 +76,37 @@ export type StatsGroupByResult = {
   count: number;
 };
 
+export type ChatLabelInfo = {
+  labelId: string;
+  accountId: string;
+  name?: string;
+  color?: number;
+  deleted: boolean;
+  predefinedId?: string;
+  listType?: number | string | null;
+  updatedAt: number;
+};
+
+export type ChatLabelAssociationInfo = {
+  labelId: string;
+  targetId: string;
+  accountId: string;
+  targetType: "chat" | "message";
+  messageId?: string;
+  updatedAt: number;
+};
+
+export type ChatStateInfo = {
+  conversationId: string;
+  accountId: string;
+  archived?: boolean | null;
+  pinnedAt?: number | null;
+  muteEndTime?: number | null;
+  unreadCount?: number | null;
+  isFavorite?: boolean | null;
+  updatedAt: number;
+};
+
 export type ContactInfo = {
   jid: string;
   accountId: string;

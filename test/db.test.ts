@@ -789,3 +789,108 @@ describe("ObserverDB", () => {
     });
   });
 });
+
+describe("ObserverDB chat metadata", () => {
+  let db: ObserverDB;
+
+  beforeEach(async () => {
+    db = await ObserverDB.create(":memory:");
+    db.insertMessage({
+      messageId: "meta-1",
+      accountId: "default",
+      sender: "+15550000001",
+      conversationId: "15550000001@s.whatsapp.net",
+      isGroup: false,
+      content: "hello",
+      timestamp: 1000,
+    });
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it("stores labels, list type, and chat associations", () => {
+    db.upsertChatLabel({
+      labelId: "lbl-work",
+      accountId: "default",
+      name: "Work",
+      color: 3,
+      predefinedId: "5",
+      listType: 5,
+    });
+    db.setChatLabelAssociation({
+      labelId: "lbl-work",
+      targetId: "15550000001@s.whatsapp.net",
+      accountId: "default",
+      associated: true,
+    });
+
+    const labels = db.listChatLabels({ accountId: "default" });
+    expect(labels).toHaveLength(1);
+    expect(labels[0].name).toBe("Work");
+    expect(labels[0].listType).toBe(5);
+
+    const metadata = db.listChatMetadata({ label: "Work" });
+    expect(metadata).toHaveLength(1);
+    expect(metadata[0].conversationId).toBe("15550000001@s.whatsapp.net");
+    expect(metadata[0].labels).toBe("Work");
+    expect(metadata[0].labelListTypes).toBe("5");
+  });
+
+  it("removes chat associations", () => {
+    db.upsertChatLabel({ labelId: "lbl-family", accountId: "default", name: "Family" });
+    db.setChatLabelAssociation({
+      labelId: "lbl-family",
+      targetId: "15550000001@s.whatsapp.net",
+      accountId: "default",
+      associated: true,
+    });
+    db.setChatLabelAssociation({
+      labelId: "lbl-family",
+      targetId: "15550000001@s.whatsapp.net",
+      accountId: "default",
+      associated: false,
+    });
+
+    expect(db.listChatMetadata({ label: "Family" })).toHaveLength(0);
+  });
+
+  it("merges chat state partial updates and filters favorites", () => {
+    db.upsertChatState({
+      conversationId: "15550000001@s.whatsapp.net",
+      accountId: "default",
+      archived: true,
+    });
+    db.upsertChatState({
+      conversationId: "15550000001@s.whatsapp.net",
+      accountId: "default",
+      pinnedAt: 12345,
+      isFavorite: true,
+    });
+
+    const [row] = db.listChatMetadata({ favoritesOnly: true });
+    expect(row.archived).toBe(1);
+    expect(row.pinnedAt).toBe(12345);
+    expect(row.isFavorite).toBe(1);
+  });
+
+  it("replaces the favorite set for an account", () => {
+    db.insertMessage({
+      messageId: "meta-2",
+      accountId: "default",
+      sender: "+15550000002",
+      conversationId: "15550000002@s.whatsapp.net",
+      isGroup: false,
+      content: "hi",
+      timestamp: 2000,
+    });
+    db.setFavorites("default", ["15550000001@s.whatsapp.net"]);
+    expect(db.listChatMetadata({ favoritesOnly: true })).toHaveLength(1);
+    db.setFavorites("default", ["15550000002@s.whatsapp.net"]);
+
+    const favorites = db.listChatMetadata({ favoritesOnly: true });
+    expect(favorites).toHaveLength(1);
+    expect(favorites[0].conversationId).toBe("15550000002@s.whatsapp.net");
+  });
+});

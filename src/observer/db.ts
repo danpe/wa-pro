@@ -61,6 +61,63 @@ CREATE TABLE IF NOT EXISTS contacts (
 
 CREATE INDEX IF NOT EXISTS idx_contacts_account ON contacts(account_id);
 CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
+
+CREATE TABLE IF NOT EXISTS chat_labels (
+  label_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  name TEXT,
+  color INTEGER,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  predefined_id TEXT,
+  list_type INTEGER,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (label_id, account_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_labels_account ON chat_labels(account_id);
+CREATE INDEX IF NOT EXISTS idx_chat_labels_name ON chat_labels(name);
+
+CREATE TABLE IF NOT EXISTS chat_label_associations (
+  label_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  target_type TEXT NOT NULL DEFAULT 'chat',
+  message_id TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (label_id, target_id, account_id, target_type, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_label_assoc_target ON chat_label_associations(target_id, account_id);
+CREATE INDEX IF NOT EXISTS idx_chat_label_assoc_label ON chat_label_associations(label_id, account_id);
+
+CREATE TABLE IF NOT EXISTS chat_state (
+  conversation_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  archived INTEGER,
+  pinned_at INTEGER,
+  mute_end_time INTEGER,
+  unread_count INTEGER,
+  is_favorite INTEGER,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  raw_json TEXT,
+  PRIMARY KEY (conversation_id, account_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_state_account ON chat_state(account_id);
+CREATE INDEX IF NOT EXISTS idx_chat_state_favorite ON chat_state(is_favorite);
+CREATE INDEX IF NOT EXISTS idx_chat_state_pinned ON chat_state(pinned_at);
+
+CREATE TABLE IF NOT EXISTS app_state_actions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id TEXT NOT NULL,
+  action_type TEXT NOT NULL,
+  target_id TEXT,
+  raw_json TEXT NOT NULL,
+  timestamp INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_app_state_actions_account_type ON app_state_actions(account_id, action_type);
+CREATE INDEX IF NOT EXISTS idx_app_state_actions_target ON app_state_actions(target_id);
 `;
 
 const MIGRATION_COLUMNS = [
@@ -177,7 +234,9 @@ export class ObserverDB {
   // Resolution: account.<id>.<key> ?? global.<key> ?? hardcoded default.
 
   getSetting(key: string): string | undefined {
-    const rows = this.query("SELECT value FROM settings WHERE key = :key", { ":key": key });
+    const rows = this.query("SELECT value FROM settings WHERE key = :key", {
+      ":key": key,
+    });
     return rows.length > 0 ? String(rows[0].value) : undefined;
   }
 
@@ -203,7 +262,9 @@ export class ObserverDB {
   /** Get a setting, resolving account → global → undefined. */
   getScoped(accountId: string | undefined, key: string): string | undefined {
     if (accountId) {
-      const accountVal = this.getSetting(this.resolveSettingKey(`account.${accountId}`, key));
+      const accountVal = this.getSetting(
+        this.resolveSettingKey(`account.${accountId}`, key),
+      );
       if (accountVal !== undefined) return accountVal;
     }
     return this.getSetting(this.resolveSettingKey("global", key));
@@ -247,13 +308,17 @@ export class ObserverDB {
     try {
       const raw = this.getScoped(accountId, "filters.blocklist");
       if (raw) blocklist = JSON.parse(raw) as string[];
-    } catch { /* invalid JSON, use default */ }
+    } catch {
+      /* invalid JSON, use default */
+    }
 
     let allowlist: string[] = ["*"];
     try {
       const raw = this.getScoped(accountId, "filters.allowlist");
       if (raw) allowlist = JSON.parse(raw) as string[];
-    } catch { /* invalid JSON, use default */ }
+    } catch {
+      /* invalid JSON, use default */
+    }
 
     const rawRetention = this.getScoped(accountId, "retentionDays");
     const retentionDays = rawRetention ? Number(rawRetention) : 90;
@@ -284,8 +349,14 @@ export class ObserverDB {
   seedSettings(settings: ObserverSettings): void {
     if (this.hasSettings()) return;
     this.setGlobal("mode", settings.mode);
-    this.setGlobal("filters.blocklist", JSON.stringify(settings.filters.blocklist));
-    this.setGlobal("filters.allowlist", JSON.stringify(settings.filters.allowlist));
+    this.setGlobal(
+      "filters.blocklist",
+      JSON.stringify(settings.filters.blocklist),
+    );
+    this.setGlobal(
+      "filters.allowlist",
+      JSON.stringify(settings.filters.allowlist),
+    );
     this.setGlobal("retentionDays", String(settings.retentionDays));
   }
 
@@ -320,7 +391,9 @@ export class ObserverDB {
   }
 
   getContact(jid: string): Record<string, unknown> | undefined {
-    const rows = this.query("SELECT * FROM contacts WHERE jid = :jid", { ":jid": jid });
+    const rows = this.query("SELECT * FROM contacts WHERE jid = :jid", {
+      ":jid": jid,
+    });
     return rows[0];
   }
 
@@ -340,7 +413,8 @@ export class ObserverDB {
       binds[":isGroup"] = params.isGroup ? 1 : 0;
     }
     const limit = Math.min(params.limit ?? 200, 500);
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const where =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     return this.query(
       `SELECT * FROM contacts ${where} ORDER BY updated_at DESC LIMIT :limit`,
       { ...binds, ":limit": limit },
@@ -351,11 +425,267 @@ export class ObserverDB {
   resolveContactName(jid: string): string | undefined {
     const contact = this.getContact(jid);
     if (!contact) return undefined;
-    return (contact.push_name as string)
-      ?? (contact.business_name as string)
-      ?? (contact.group_subject as string)
-      ?? (contact.phone as string)
-      ?? undefined;
+    return (
+      (contact.push_name as string) ??
+      (contact.business_name as string) ??
+      (contact.group_subject as string) ??
+      (contact.phone as string) ??
+      undefined
+    );
+  }
+
+  // ── WhatsApp chat-list metadata ───────────────────────────────────
+
+  upsertChatLabel(label: {
+    labelId: string;
+    accountId: string;
+    name?: string;
+    color?: number;
+    deleted?: boolean;
+    predefinedId?: string;
+    listType?: number | string | null;
+  }): void {
+    this.db.run(
+      `INSERT OR REPLACE INTO chat_labels (label_id, account_id, name, color, deleted, predefined_id, list_type, updated_at)
+       VALUES (:labelId, :accountId, :name, :color, :deleted, :predefinedId, :listType, :updatedAt)`,
+      {
+        ":labelId": label.labelId,
+        ":accountId": label.accountId,
+        ":name": label.name ?? null,
+        ":color": label.color ?? null,
+        ":deleted": label.deleted ? 1 : 0,
+        ":predefinedId": label.predefinedId ?? null,
+        ":listType": normalizeOptionalNumber(label.listType),
+        ":updatedAt": Date.now(),
+      },
+    );
+    this.scheduleSave();
+  }
+
+  setChatLabelAssociation(params: {
+    labelId: string;
+    targetId: string;
+    accountId: string;
+    targetType?: "chat" | "message";
+    messageId?: string;
+    associated: boolean;
+  }): void {
+    const targetType = params.targetType ?? "chat";
+    const messageId = params.messageId ?? "";
+    if (!params.associated) {
+      this.db.run(
+        `DELETE FROM chat_label_associations
+         WHERE label_id = :labelId AND target_id = :targetId AND account_id = :accountId
+           AND target_type = :targetType AND message_id = :messageId`,
+        {
+          ":labelId": params.labelId,
+          ":targetId": params.targetId,
+          ":accountId": params.accountId,
+          ":targetType": targetType,
+          ":messageId": messageId,
+        },
+      );
+      this.scheduleSave();
+      return;
+    }
+
+    this.db.run(
+      `INSERT OR REPLACE INTO chat_label_associations
+         (label_id, target_id, account_id, target_type, message_id, updated_at)
+       VALUES (:labelId, :targetId, :accountId, :targetType, :messageId, :updatedAt)`,
+      {
+        ":labelId": params.labelId,
+        ":targetId": params.targetId,
+        ":accountId": params.accountId,
+        ":targetType": targetType,
+        ":messageId": messageId,
+        ":updatedAt": Date.now(),
+      },
+    );
+    this.scheduleSave();
+  }
+
+  upsertChatState(state: {
+    conversationId: string;
+    accountId: string;
+    archived?: boolean | null;
+    pinnedAt?: number | null;
+    muteEndTime?: number | null;
+    unreadCount?: number | null;
+    isFavorite?: boolean | null;
+    raw?: unknown;
+  }): void {
+    const existing = this.query(
+      "SELECT * FROM chat_state WHERE conversation_id = :conversationId AND account_id = :accountId",
+      {
+        ":conversationId": state.conversationId,
+        ":accountId": state.accountId,
+      },
+    )[0];
+    this.db.run(
+      `INSERT OR REPLACE INTO chat_state
+         (conversation_id, account_id, archived, pinned_at, mute_end_time, unread_count, is_favorite, updated_at, raw_json)
+       VALUES (:conversationId, :accountId, :archived, :pinnedAt, :muteEndTime, :unreadCount, :isFavorite, :updatedAt, :rawJson)`,
+      {
+        ":conversationId": state.conversationId,
+        ":accountId": state.accountId,
+        ":archived":
+          state.archived === undefined
+            ? (existing?.archived ?? null)
+            : state.archived === null
+              ? null
+              : state.archived
+                ? 1
+                : 0,
+        ":pinnedAt":
+          state.pinnedAt === undefined
+            ? (existing?.pinned_at ?? null)
+            : state.pinnedAt,
+        ":muteEndTime":
+          state.muteEndTime === undefined
+            ? (existing?.mute_end_time ?? null)
+            : state.muteEndTime,
+        ":unreadCount":
+          state.unreadCount === undefined
+            ? (existing?.unread_count ?? null)
+            : state.unreadCount,
+        ":isFavorite":
+          state.isFavorite === undefined
+            ? (existing?.is_favorite ?? null)
+            : state.isFavorite === null
+              ? null
+              : state.isFavorite
+                ? 1
+                : 0,
+        ":updatedAt": Date.now(),
+        ":rawJson":
+          state.raw === undefined
+            ? (existing?.raw_json ?? null)
+            : safeJson(state.raw),
+      },
+    );
+    this.scheduleSave();
+  }
+
+  setFavorites(accountId: string, favoriteIds: string[], raw?: unknown): void {
+    this.db.run(
+      "UPDATE chat_state SET is_favorite = 0 WHERE account_id = :accountId AND is_favorite = 1",
+      { ":accountId": accountId },
+    );
+    for (const conversationId of favoriteIds) {
+      this.upsertChatState({
+        conversationId,
+        accountId,
+        isFavorite: true,
+        raw,
+      });
+    }
+    this.recordAppStateAction({
+      accountId,
+      actionType: "favorites",
+      raw: raw ?? { favorites: favoriteIds },
+    });
+    this.scheduleSave();
+  }
+
+  recordAppStateAction(action: {
+    accountId: string;
+    actionType: string;
+    targetId?: string;
+    raw: unknown;
+    timestamp?: number;
+  }): void {
+    this.db.run(
+      `INSERT INTO app_state_actions (account_id, action_type, target_id, raw_json, timestamp)
+       VALUES (:accountId, :actionType, :targetId, :rawJson, :timestamp)`,
+      {
+        ":accountId": action.accountId,
+        ":actionType": action.actionType,
+        ":targetId": action.targetId ?? null,
+        ":rawJson": safeJson(action.raw),
+        ":timestamp": action.timestamp ?? Date.now(),
+      },
+    );
+    this.scheduleSave();
+  }
+
+  listChatMetadata(params: {
+    accountId?: string;
+    conversationId?: string;
+    label?: string;
+    favoritesOnly?: boolean;
+    limit?: number;
+  }): Array<Record<string, unknown>> {
+    const conditions: string[] = [];
+    const binds: Record<string, unknown> = {};
+    if (params.accountId) {
+      conditions.push("m.account_id = :accountId");
+      binds[":accountId"] = params.accountId;
+    }
+    if (params.conversationId) {
+      conditions.push("m.conversation_id = :conversationId");
+      binds[":conversationId"] = params.conversationId;
+    }
+    if (params.favoritesOnly) {
+      conditions.push("COALESCE(cs.is_favorite, 0) = 1");
+    }
+    if (params.label) {
+      conditions.push(
+        "EXISTS (SELECT 1 FROM chat_label_associations cla2 JOIN chat_labels cl2 ON cl2.label_id = cla2.label_id AND cl2.account_id = cla2.account_id WHERE cla2.target_type = 'chat' AND cla2.target_id = m.conversation_id AND cla2.account_id = m.account_id AND (cl2.name = :label OR cl2.label_id = :label))",
+      );
+      binds[":label"] = params.label;
+    }
+    const where =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const limit = Math.min(params.limit ?? 100, 500);
+    return this.query(
+      `SELECT m.conversation_id AS conversationId,
+              m.account_id AS accountId,
+              MAX(m.group_name) AS groupName,
+              COALESCE(MAX(c.push_name), MAX(c.business_name), MAX(c.group_subject), MAX(c.phone)) AS contactName,
+              COUNT(*) AS messageCount,
+              MAX(m.timestamp) AS lastMessageAt,
+              cs.archived AS archived,
+              cs.pinned_at AS pinnedAt,
+              cs.mute_end_time AS muteEndTime,
+              cs.unread_count AS unreadCount,
+              cs.is_favorite AS isFavorite,
+              GROUP_CONCAT(DISTINCT cl.name) AS labels,
+              GROUP_CONCAT(DISTINCT cla.label_id) AS labelIds,
+              GROUP_CONCAT(DISTINCT cl.list_type) AS labelListTypes
+       FROM messages m
+       LEFT JOIN contacts c ON c.jid = m.conversation_id AND c.account_id = m.account_id
+       LEFT JOIN chat_state cs ON cs.conversation_id = m.conversation_id AND cs.account_id = m.account_id
+       LEFT JOIN chat_label_associations cla ON cla.target_id = m.conversation_id AND cla.account_id = m.account_id AND cla.target_type = 'chat'
+       LEFT JOIN chat_labels cl ON cl.label_id = cla.label_id AND cl.account_id = cla.account_id AND cl.deleted = 0
+       ${where}
+       GROUP BY m.conversation_id, m.account_id
+       ORDER BY COALESCE(cs.pinned_at, 0) DESC, lastMessageAt DESC
+       LIMIT :limit`,
+      { ...binds, ":limit": limit },
+    );
+  }
+
+  listChatLabels(params: {
+    accountId?: string;
+    limit?: number;
+  }): Array<Record<string, unknown>> {
+    const conditions: string[] = [];
+    const binds: Record<string, unknown> = {};
+    if (params.accountId) {
+      conditions.push("account_id = :accountId");
+      binds[":accountId"] = params.accountId;
+    }
+    const where =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const limit = Math.min(params.limit ?? 100, 500);
+    return this.query(
+      `SELECT label_id AS labelId, account_id AS accountId, name, color, deleted, predefined_id AS predefinedId, list_type AS listType, updated_at AS updatedAt
+       FROM chat_labels ${where}
+       ORDER BY deleted ASC, name ASC, label_id ASC
+       LIMIT :limit`,
+      { ...binds, ":limit": limit },
+    );
   }
 
   // ── FTS Search ───────────────────────────────────────────────────
@@ -387,16 +717,24 @@ export class ObserverDB {
   }): Array<Record<string, unknown>> {
     const conditions: string[] = ["messages_fts MATCH :ftsQuery"];
     const binds: Record<string, unknown> = {
-      ":ftsQuery": params.query.split(/\s+/).filter(Boolean).map(t => `"${t}"`).join(" OR "),
+      ":ftsQuery": params.query
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((t) => `"${t}"`)
+        .join(" OR "),
     };
 
     if (params.sender) {
-      conditions.push("(m.sender = :sender OR m.sender_e164 = :sender OR m.sender_name LIKE :senderLike)");
+      conditions.push(
+        "(m.sender = :sender OR m.sender_e164 = :sender OR m.sender_name LIKE :senderLike)",
+      );
       binds[":sender"] = params.sender;
       binds[":senderLike"] = `%${params.sender}%`;
     }
     if (params.group) {
-      conditions.push("(m.conversation_id = :group OR m.group_name LIKE :groupLike)");
+      conditions.push(
+        "(m.conversation_id = :group OR m.group_name LIKE :groupLike)",
+      );
       binds[":group"] = params.group;
       binds[":groupLike"] = `%${params.group}%`;
     }
@@ -427,7 +765,9 @@ export class ObserverDB {
   }
 
   /** Get pending backfill requests for an account. */
-  getPendingBackfills(accountId: string): Array<{ key: string; value: Record<string, unknown> }> {
+  getPendingBackfills(
+    accountId: string,
+  ): Array<{ key: string; value: Record<string, unknown> }> {
     const rows = this.query(
       "SELECT key, value FROM settings WHERE key LIKE :prefix",
       { ":prefix": `backfill.pending.${accountId}.%` },
@@ -439,9 +779,14 @@ export class ObserverDB {
   }
 
   /** Get the oldest message for a conversation (used as anchor for backfill). */
-  getOldestMessage(conversationId: string, accountId?: string): Record<string, unknown> | undefined {
+  getOldestMessage(
+    conversationId: string,
+    accountId?: string,
+  ): Record<string, unknown> | undefined {
     const conditions = ["conversation_id = :conversationId"];
-    const binds: Record<string, unknown> = { ":conversationId": conversationId };
+    const binds: Record<string, unknown> = {
+      ":conversationId": conversationId,
+    };
     if (accountId) {
       conditions.push("account_id = :accountId");
       binds[":accountId"] = accountId;
@@ -457,7 +802,12 @@ export class ObserverDB {
 
   /** Migrate unscoped keys (from before per-account support) to global.* prefix. */
   migrateToScopedKeys(): void {
-    const legacyKeys = ["mode", "filters.blocklist", "filters.allowlist", "retentionDays"];
+    const legacyKeys = [
+      "mode",
+      "filters.blocklist",
+      "filters.allowlist",
+      "retentionDays",
+    ];
     for (const key of legacyKeys) {
       const legacy = this.getSetting(key);
       if (legacy !== undefined && this.getGlobal(key) === undefined) {
@@ -511,7 +861,10 @@ export class ObserverDB {
     this.scheduleSave();
   }
 
-  private query(sql: string, binds: Record<string, unknown> = {}): Array<Record<string, unknown>> {
+  private query(
+    sql: string,
+    binds: Record<string, unknown> = {},
+  ): Array<Record<string, unknown>> {
     const stmt = this.db.prepare(sql);
     stmt.bind(binds);
     const results: Array<Record<string, unknown>> = [];
@@ -536,12 +889,16 @@ export class ObserverDB {
 
     const terms = params.query.split(/\s+/).filter(Boolean);
     for (let i = 0; i < terms.length; i++) {
-      conditions.push(`(m.content LIKE :term${i} OR m.sender_name LIKE :term${i} OR m.group_name LIKE :term${i})`);
+      conditions.push(
+        `(m.content LIKE :term${i} OR m.sender_name LIKE :term${i} OR m.group_name LIKE :term${i})`,
+      );
       binds[`:term${i}`] = `%${terms[i]}%`;
     }
 
     if (params.sender) {
-      conditions.push("(m.sender = :sender OR m.sender_e164 = :sender OR m.sender_name LIKE :senderLike)");
+      conditions.push(
+        "(m.sender = :sender OR m.sender_e164 = :sender OR m.sender_name LIKE :senderLike)",
+      );
       binds[":sender"] = params.sender;
       binds[":senderLike"] = `%${params.sender}%`;
     }
@@ -597,7 +954,9 @@ export class ObserverDB {
       binds[":conversationId"] = params.conversationId;
     }
     if (params.sender) {
-      conditions.push("(sender = :sender OR sender_e164 = :sender OR sender_name LIKE :senderLike)");
+      conditions.push(
+        "(sender = :sender OR sender_e164 = :sender OR sender_name LIKE :senderLike)",
+      );
       binds[":sender"] = params.sender;
       binds[":senderLike"] = `%${params.sender}%`;
     }
@@ -607,7 +966,8 @@ export class ObserverDB {
     }
 
     const limit = Math.min(params.limit ?? 50, 200);
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const where =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const sql = `
       SELECT id, message_id, account_id, sender, sender_name,
              sender_e164, conversation_id, is_group, group_id,
@@ -631,7 +991,9 @@ export class ObserverDB {
     limit?: number;
   }): Array<Record<string, unknown>> {
     const conditions: string[] = ["conversation_id = :conversationId"];
-    const binds: Record<string, unknown> = { ":conversationId": params.conversationId };
+    const binds: Record<string, unknown> = {
+      ":conversationId": params.conversationId,
+    };
 
     if (params.accountId) {
       conditions.push("account_id = :accountId");
@@ -676,7 +1038,8 @@ export class ObserverDB {
     }
 
     const limit = Math.min(params.limit ?? 50, 200);
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const where =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const sql = `
       SELECT
         conversation_id AS conversationId,
@@ -721,7 +1084,8 @@ export class ObserverDB {
       binds[":afterDate"] = params.afterDate;
     }
 
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const where =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
 
     const statsSql = `
       SELECT
@@ -778,7 +1142,9 @@ export class ObserverDB {
   prune(retentionDays: number): number {
     if (retentionDays <= 0) return 0;
     const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
-    this.db.run("DELETE FROM messages WHERE timestamp < :cutoff", { ":cutoff": cutoffMs });
+    this.db.run("DELETE FROM messages WHERE timestamp < :cutoff", {
+      ":cutoff": cutoffMs,
+    });
     const result = this.query("SELECT changes() AS count");
     this.scheduleSave();
     return (result[0]?.count as number) ?? 0;
@@ -791,5 +1157,27 @@ export class ObserverDB {
       this.saveTimer = null;
     }
     this.db.close();
+  }
+}
+
+function normalizeOptionalNumber(
+  value: number | string | null | undefined,
+): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function safeJson(value: unknown): string {
+  try {
+    return (
+      JSON.stringify(value, (_key, val) => {
+        if (typeof val === "bigint") return val.toString();
+        if (typeof val === "function") return undefined;
+        return val;
+      }) ?? "null"
+    );
+  } catch {
+    return JSON.stringify({ unserializable: true });
   }
 }
